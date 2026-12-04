@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -14,9 +15,11 @@ import (
 	rhafv1alpha1 "github.com/rhaf-ai/rhaf-portal-operator/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -68,8 +71,11 @@ type RHAFPortalCoreReconciler struct {
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,resourceNames=rhaf-core-data,verbs=patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=ingressclasses,verbs=list
 
 // Reconcile installs the Core Deployment, its data PVC, and the internal Services.
 func (r *RHAFPortalCoreReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
@@ -78,14 +84,36 @@ func (r *RHAFPortalCoreReconciler) Reconcile(ctx context.Context, request ctrl.R
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	logger := ctrl.LoggerFrom(ctx).WithValues("generation", core.Generation, "workloadNamespace", r.WorkloadNamespace)
+	ctx = ctrl.LoggerInto(ctx, logger)
+	logger.V(1).Info("Reconciling RHAFPortalCore", "observedGeneration", core.Status.ObservedGeneration)
+
 	// Deployment and Services are garbage-collected through owner references.
 	// The PVC has no owner reference and is retained.
-	if err := reconcileFinalizer(ctx, r.Client, core); err != nil || !core.DeletionTimestamp.IsZero() {
+	if err := reconcileResourceMetadata(ctx, r.Client, core); err != nil || !core.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, err
 	}
 
 	original := core.DeepCopy()
-	result, reconcileErr := r.reconcileWorkload(ctx, core)
+	active, err := r.activeInstallation(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if active != core.Name {
+		setCondition(core, rhafv1alpha1.ConditionConfigValid, metav1.ConditionFalse, reasonDuplicateInstallation,
+			fmt.Sprintf("RHAFPortalCore %q is the active installation", active))
+		setCondition(core, rhafv1alpha1.ConditionCoreAvailable, metav1.ConditionFalse, reasonNotDeployed,
+			"This installation is not active")
+		meta.RemoveStatusCondition(&core.Status.Conditions, rhafv1alpha1.ConditionIngressConfigured)
+		meta.RemoveStatusCondition(&core.Status.Conditions, rhafv1alpha1.ConditionManagementIngressConfigured)
+		core.Status.ObservedGeneration = core.Generation
+
+		return ctrl.Result{}, r.patchCoreStatus(ctx, original, core)
+	}
+
+	result, workloadApplied, reconcileErr := r.reconcileWorkload(ctx, core)
+	// Disablement remains available when this generation's workload could not be applied.
+	ingressErr := r.reconcileIngresses(ctx, core, workloadApplied && reconcileErr == nil)
 	var alreadyOwned *controllerutil.AlreadyOwnedError
 	switch {
 	case errors.As(reconcileErr, &alreadyOwned):
@@ -97,68 +125,72 @@ func (r *RHAFPortalCoreReconciler) Reconcile(ctx context.Context, request ctrl.R
 		setCondition(core, rhafv1alpha1.ConditionCoreAvailable, metav1.ConditionFalse, reasonReconcileError, reconcileErr.Error())
 	}
 
+	reconcileErr = errors.Join(reconcileErr, ingressErr)
 	core.Status.ObservedGeneration = core.Generation
-	if err := r.Status().Patch(ctx, core, client.MergeFrom(original)); err != nil {
+	if err := r.patchCoreStatus(ctx, original, core); err != nil {
 		return ctrl.Result{}, errors.Join(reconcileErr, fmt.Errorf("update status: %w", err))
 	}
 
 	return result, reconcileErr
 }
 
-func (r *RHAFPortalCoreReconciler) reconcileWorkload(ctx context.Context, core *rhafv1alpha1.RHAFPortalCore) (ctrl.Result, error) {
-	active, err := r.activeInstallation(ctx)
-	if err != nil {
-		return ctrl.Result{}, err
+func (r *RHAFPortalCoreReconciler) patchCoreStatus(ctx context.Context, original, core *rhafv1alpha1.RHAFPortalCore) error {
+	if err := r.Status().Patch(ctx, core, client.MergeFrom(original)); err != nil {
+		return err
 	}
-	if active != core.Name {
-		setCondition(core, rhafv1alpha1.ConditionConfigValid, metav1.ConditionFalse, reasonDuplicateInstallation,
-			fmt.Sprintf("RHAFPortalCore %q is the active installation", active))
-		setCondition(core, rhafv1alpha1.ConditionCoreAvailable, metav1.ConditionFalse, reasonNotDeployed,
-			"This installation is not active")
+	logConditionChanges(ctx, original.Status.Conditions, core.Status.Conditions, nil)
 
-		return ctrl.Result{}, nil
-	}
+	return nil
+}
+
+func (r *RHAFPortalCoreReconciler) reconcileWorkload(ctx context.Context, core *rhafv1alpha1.RHAFPortalCore) (ctrl.Result, bool, error) {
 	if err := r.ensureDataPVC(ctx, core); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
 	if err := r.applyService(ctx, core, coreManagementServiceName, managementPortName, managementPort(core)); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
 	if err := r.applyService(ctx, core, coreMCPServiceName, mcpPortName, mcpPort(core)); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
 
 	configHash, reason, message, err := r.resolveWanakuConfig(ctx, core)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
 	if reason != "" {
 		setCondition(core, rhafv1alpha1.ConditionConfigValid, metav1.ConditionFalse, reason, message)
 
-		return r.reportAvailability(ctx, core)
+		result, availabilityErr := r.reportAvailability(ctx, core)
+
+		return result, false, availabilityErr
 	}
 	setCondition(core, rhafv1alpha1.ConditionConfigValid, metav1.ConditionTrue, reasonValid, "Configuration is valid")
 
 	deployment := &appsv1.Deployment{Name: coreDeploymentName, Namespace: r.WorkloadNamespace}
 	waiting, err := r.previousCoreRunning(ctx, deployment)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
 	if waiting {
 		setCondition(core, rhafv1alpha1.ConditionCoreAvailable, metav1.ConditionFalse, reasonPreviousInstallationCleanup,
 			"Waiting for the previous Core pod to exit and release the data volume")
 
-		return ctrl.Result{RequeueAfter: cleanupRequeue}, nil
+		return ctrl.Result{RequeueAfter: cleanupRequeue}, false, nil
 	}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, deployment, func() error {
+	operation, err := controllerutil.CreateOrUpdate(ctx, r.Client, deployment, func() error {
 		mutateDeployment(deployment, core, configHash)
 
 		return controllerutil.SetControllerReference(core, deployment, r.Scheme())
-	}); err != nil {
-		return ctrl.Result{}, fmt.Errorf("apply deployment: %w", err)
+	})
+	if err != nil {
+		return ctrl.Result{}, false, fmt.Errorf("apply deployment: %w", err)
 	}
+	logWorkloadChange(ctx, "Deployment", deployment.Name, operation)
 
-	return r.reportAvailability(ctx, core)
+	result, err := r.reportAvailability(ctx, core)
+
+	return result, true, err
 }
 
 // activeInstallation keeps the current workload owner active. If nothing is
@@ -231,26 +263,48 @@ func (r *RHAFPortalCoreReconciler) previousCoreRunning(ctx context.Context, depl
 // ensureDataPVC creates the data claim once. Size and storage class are not
 // updated afterwards because most of the claim specification is immutable.
 func (r *RHAFPortalCoreReconciler) ensureDataPVC(ctx context.Context, core *rhafv1alpha1.RHAFPortalCore) error {
-	err := r.Get(ctx, types.NamespacedName{Name: coreDataPVCName, Namespace: r.WorkloadNamespace}, &corev1.PersistentVolumeClaim{})
+	claim := &corev1.PersistentVolumeClaim{}
+	err := r.Get(ctx, types.NamespacedName{Name: coreDataPVCName, Namespace: r.WorkloadNamespace}, claim)
+	if err == nil {
+		desired := labels.Merge(claim.Labels, OperatorLabels())
+		if maps.Equal(claim.Labels, desired) {
+			return nil
+		}
+		patch := client.MergeFromWithOptions(claim.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		claim.Labels = desired
+		if err := r.Patch(ctx, claim, patch); err != nil {
+			return fmt.Errorf("label data PVC: %w", err)
+		}
+		logWorkloadChange(ctx, "PersistentVolumeClaim", coreDataPVCName, controllerutil.OperationResultUpdated)
+
+		return nil
+	}
 	if !apierrors.IsNotFound(err) {
 		return err
 	}
-	if err := r.Create(ctx, newDataPVC(core, r.WorkloadNamespace)); err != nil && !apierrors.IsAlreadyExists(err) {
+	if err := r.Create(ctx, newDataPVC(core, r.WorkloadNamespace)); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return nil
+		}
+
 		return fmt.Errorf("create data PVC: %w", err)
 	}
+	logWorkloadChange(ctx, "PersistentVolumeClaim", coreDataPVCName, controllerutil.OperationResultCreated)
 
 	return nil
 }
 
 func (r *RHAFPortalCoreReconciler) applyService(ctx context.Context, core *rhafv1alpha1.RHAFPortalCore, name, portName string, port int32) error {
 	service := &corev1.Service{Name: name, Namespace: r.WorkloadNamespace}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, service, func() error {
+	operation, err := controllerutil.CreateOrUpdate(ctx, r.Client, service, func() error {
 		mutateService(service, core, portName, port)
 
 		return controllerutil.SetControllerReference(core, service, r.Scheme())
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("apply service %s: %w", name, err)
 	}
+	logWorkloadChange(ctx, "Service", service.Name, operation)
 
 	return nil
 }
@@ -404,6 +458,7 @@ func (r *RHAFPortalCoreReconciler) SetupWithManager(manager ctrl.Manager) error 
 		For(&rhafv1alpha1.RHAFPortalCore{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
+		Owns(&networkingv1.Ingress{}).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.coresForConfigMap), builder.OnlyMetadata).
 		Watches(&rhafv1alpha1.RHAFPortalCore{}, handler.EnqueueRequestsFromMapFunc(r.remainingCores), builder.WithPredicates(predicate.Funcs{
 			CreateFunc:  func(event.CreateEvent) bool { return false },
