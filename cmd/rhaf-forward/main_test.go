@@ -1,0 +1,192 @@
+// Copyright 2026 The RHAF Portal Operator Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+const (
+	testCollection = "/api/rhaf/v1/forwards"
+	testAddress    = "http://upstream.example.test/mcp"
+	testForward    = `{"name":"tools","address":"http://upstream.example.test/mcp","namespaceBase":"demo",
+		"conventionalNamespace":"demo-all","progressiveNamespace":"demo-progressive","registrationId":"id-1",
+		"labels":{},"credentialBindings":{},"state":"active","available":null,"message":null}`
+)
+
+func TestReadCommands(t *testing.T) {
+	const reservation = `{"name":"cleanup","address":"","namespaceBase":"reserved",
+		"conventionalNamespace":"reserved-all","progressiveNamespace":"reserved-progressive","registrationId":"id-2",
+		"labels":{},"credentialBindings":{},"state":"failedRegistrationCleanup","available":null,"message":null}`
+	for _, tc := range []struct {
+		command, path, data string
+		want                []string
+	}{
+		{
+			command: "list", path: testCollection, data: "[" + testForward + "," + reservation + "]",
+			want: []string{"NAME", "STATE", "cleanup", "failedRegistrationCleanup", "tools", "active"},
+		},
+		{
+			command: "list", path: testCollection, data: "[]",
+			want: []string{"No forwards."},
+		},
+		{
+			command: "get", path: testCollection + "/tools", data: testForward,
+			want: []string{"tools", "active", testAddress, "demo"},
+		},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != tc.path {
+					t.Errorf("request = %s %s, want GET %s", r.Method, r.URL.Path, tc.path)
+				}
+				_, _ = fmt.Fprintf(w, `{"data":%s,"error":null}`, tc.data)
+			}))
+			defer server.Close()
+
+			args := []string{tc.command, "--core-url", server.URL}
+			if tc.command == "get" {
+				args = append(args, "tools")
+			}
+			var stdout, stderr bytes.Buffer
+			if code := run(t.Context(), args, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+				t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
+			}
+			output := stdout.String()
+			for _, want := range tc.want {
+				_, rest, found := strings.Cut(output, want)
+				if !found {
+					t.Fatalf("stdout = %q, want %q in sequence %q", stdout.String(), want, tc.want)
+				}
+				output = rest
+			}
+		})
+	}
+}
+
+func TestWriteCommands(t *testing.T) {
+	for _, tc := range []struct {
+		command, method, path string
+		status                int
+	}{
+		{"create", http.MethodPost, testCollection, http.StatusCreated},
+		{"replace", http.MethodPut, testCollection + "/tools", http.StatusOK},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != tc.method || r.URL.Path != tc.path || r.Header.Get("Content-Type") != "application/json" {
+					t.Errorf("request = %s %s (%s), want %s %s (application/json)", r.Method, r.URL.Path, r.Header.Get("Content-Type"), tc.method, tc.path)
+				}
+				want := map[string]string{"name": "tools", "address": testAddress, "namespaceBase": "demo"}
+				var body map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !reflect.DeepEqual(body, want) {
+					t.Errorf("request body = %v, want %v, decode error = %v", body, want, err)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprintf(w, `{"data":%s,"error":null}`, testForward)
+			}))
+			defer server.Close()
+
+			args := []string{tc.command, "tools", "--core-url", server.URL, "--address", testAddress, "--namespace-base", "demo"}
+			var stdout, stderr bytes.Buffer
+			code := run(t.Context(), args, &stdout, &stderr)
+			if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), "tools") || !strings.Contains(stdout.String(), "active") {
+				t.Errorf("exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+func TestGetDistinguishesConfirmedAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		name, collectionBody string
+		collectionStatus     int
+		exit                 int
+	}{
+		{"absent", `{"data":[],"error":null}`, http.StatusOK, 3},
+		{"fallback route", `{"data":null,"error":"not found"}`, http.StatusNotFound, 1},
+		{"reservation still present", `{"data":[{"name":"tools","state":"registering"}],"error":null}`, http.StatusOK, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case testCollection + "/tools":
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"data":null,"error":"not found"}`)
+				case testCollection:
+					w.WriteHeader(tc.collectionStatus)
+					_, _ = io.WriteString(w, tc.collectionBody)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer server.Close()
+
+			var stdout, stderr bytes.Buffer
+			code := run(t.Context(), []string{"get", "tools", "--core-url", server.URL}, &stdout, &stderr)
+			if code != tc.exit || stdout.Len() != 0 || stderr.Len() == 0 {
+				t.Errorf("exit = %d, want %d, stdout = %q, stderr = %q", code, tc.exit, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+func TestListRejectsInvalidCollection(t *testing.T) {
+	for _, body := range []string{
+		`{"data":null,"error":null}`,
+		`{"data":[]}`,
+		`{"data":[],"error":"failed"}`,
+		`{"data":[{"name":"tools"}],"error":null}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, body)
+			}))
+			defer server.Close()
+
+			var stdout, stderr bytes.Buffer
+			code := run(t.Context(), []string{"list", "--core-url", server.URL}, &stdout, &stderr)
+			if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "collection") {
+				t.Errorf("exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+func TestHelpAndUsageErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		exit int
+		want string
+	}{
+		{"help", []string{"--help"}, 0, "rhaf-forward create"},
+		{"missing Core URL", []string{"list"}, 2, "--core-url"},
+		{"missing name", []string{"get", "--core-url", "http://127.0.0.1:8080"}, 2, "name"},
+		{"missing write input", []string{"create", "tools", "--core-url", "http://127.0.0.1:8080", "--address", testAddress}, 2, "--namespace-base"},
+		{"unexpected write input", []string{"list", "--core-url", "http://127.0.0.1:8080", "--address", testAddress}, 2, "address"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(t.Context(), tc.args, &stdout, &stderr)
+			output := stderr.String()
+			other := stdout.String()
+			if tc.exit == 0 {
+				output, other = other, output
+			}
+			if code != tc.exit || !strings.Contains(output, tc.want) || other != "" {
+				t.Errorf("exit = %d, want %d, stdout = %q, stderr = %q, want %q", code, tc.exit, stdout.String(), stderr.String(), tc.want)
+			}
+		})
+	}
+}

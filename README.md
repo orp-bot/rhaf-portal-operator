@@ -313,9 +313,37 @@ Endpoint deletion cleanup and periodic status refresh are tracked separately.
 
 The operator uses the
 [Core lifecycle contract](https://github.com/rhaf-ai/rhaf-portal-core/blob/05ba96e38b7873af60ded48584f2bcecfeb750dd/crates/rhaf-api/openapi.json).
-The Go tests simulate its responses. To test create, read, and replacement
-against a real implementation, start a disposable Core instance with the
-lifecycle routes enabled. Provide an MCP endpoint that Core can reach:
+Build the manual test CLI with `make build`. Use a disposable Core deployment
+with the lifecycle routes enabled and two MCP endpoints that Core can reach.
+In one terminal, forward the management port. Replace `rhaf-system` with the
+namespace of the disposable deployment.
+
+```bash
+kubectl -n rhaf-system port-forward svc/rhaf-core-management 18080:management
+```
+
+In another terminal, run the commands below. Replace the two MCP URLs with
+your endpoints. Keep the same namespace base during replacement.
+
+```bash
+core_url=http://127.0.0.1:18080
+./build/rhaf-forward create demo --core-url "$core_url" \
+  --address http://mcp-fixture:8080/mcp --namespace-base demo
+./build/rhaf-forward list --core-url "$core_url"
+./build/rhaf-forward get demo --core-url "$core_url"
+./build/rhaf-forward replace demo --core-url "$core_url" \
+  --address http://mcp-fixture-v2:8080/mcp --namespace-base demo
+```
+
+`list` shows forward names and lifecycle states, including namespace-only
+reservations. `get` exits with code 3 when Core confirms absence. Request
+failures exit with code 1, and invalid arguments exit with code 2. Run
+`./build/rhaf-forward --help` for examples. Discard the Core instance and its
+data after the walkthrough.
+
+The Go tests simulate Core responses. To run the lifecycle integration test
+against a disposable Core instance, provide its management URL and an MCP
+endpoint that Core can reach.
 
 ```bash
 RHAF_CORE_INTEGRATION_URL=http://127.0.0.1:8080 \

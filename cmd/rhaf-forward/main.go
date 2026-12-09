@@ -1,0 +1,196 @@
+// Copyright 2026 The RHAF Portal Operator Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/rhaf-ai/rhaf-portal-operator/internal/rhaf"
+)
+
+const (
+	exitFailure = 1
+	exitUsage   = 2
+	exitAbsent  = 3
+)
+
+const help = `Test the Portal Core forward API.
+
+Usage:
+  rhaf-forward list --core-url URL
+  rhaf-forward get NAME --core-url URL
+  rhaf-forward create NAME --core-url URL --address URL --namespace-base BASE
+  rhaf-forward replace NAME --core-url URL --address URL --namespace-base BASE
+
+--core-url selects the Core management listener.
+--address is an MCP endpoint reachable from Core.
+--namespace-base is required for writes. Keep the same base when replacing.
+
+Examples:
+  rhaf-forward list --core-url http://127.0.0.1:18080
+  rhaf-forward get demo --core-url http://127.0.0.1:18080
+  rhaf-forward create demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture:8080/mcp --namespace-base demo
+  rhaf-forward replace demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture-v2:8080/mcp --namespace-base demo
+
+Exit codes: 0 success, 1 request or output failure, 2 invalid usage, 3 forward confirmed absent by get.
+`
+
+func main() {
+	os.Exit(run(context.Background(), os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || slices.Contains([]string{"help", "-h", "--help"}, args[0]) {
+		_, _ = io.WriteString(stdout, help)
+
+		return 0
+	}
+
+	command := args[0]
+	coreURL, desired, err := parseArgs(command, args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		_, _ = io.WriteString(stdout, help)
+
+		return 0
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "rhaf-forward: %v. Run rhaf-forward --help for usage.\n", err)
+
+		return exitUsage
+	}
+
+	client := rhaf.New(coreURL, nil)
+	if command == "get" {
+		forward, err := client.Get(ctx, desired.Name)
+		if err != nil {
+			return reportFailure(stderr, command, err)
+		}
+		if forward == nil {
+			_, _ = fmt.Fprintf(stderr, "rhaf-forward: forward %q is absent. Use list to see existing forwards.\n", desired.Name)
+
+			return exitAbsent
+		}
+
+		_, err = fmt.Fprintf(stdout, "Name: %q\nState: %s\nAddress: %q\nNamespace base: %q\n",
+			forward.Name, forward.State, forward.Address, forward.NamespaceBase)
+
+		return reportFailure(stderr, command, err)
+	}
+
+	switch command {
+	case "list":
+		err = list(ctx, stdout, client)
+	case "create":
+		err = client.Create(ctx, desired)
+	case "replace":
+		err = client.Replace(ctx, desired)
+	}
+	if err == nil && command != "list" {
+		_, err = fmt.Fprintf(stdout, "%s %q: %s\n", command, desired.Name, rhaf.StateActive)
+	}
+
+	return reportFailure(stderr, command, err)
+}
+
+func parseArgs(command string, args []string) (string, rhaf.ForwardRequest, error) {
+	var desired rhaf.ForwardRequest
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	coreURL := flags.String("core-url", "", "Core management base URL")
+	switch command {
+	case "create", "replace":
+		flags.StringVar(&desired.Address, "address", "", "MCP endpoint address")
+		flags.StringVar(&desired.NamespaceBase, "namespace-base", "", "namespace base")
+	case "list", "get":
+	default:
+		return "", desired, fmt.Errorf("unknown command %q", command)
+	}
+
+	// Accept NAME before flags as well as the flag package's flags-first form.
+	if command != "list" && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		desired.Name, args = args[0], args[1:]
+	}
+	if err := flags.Parse(args); err != nil {
+		return "", desired, err
+	}
+	if command != "list" && desired.Name == "" && flags.NArg() == 1 {
+		desired.Name = flags.Arg(0)
+	} else if flags.NArg() != 0 {
+		return "", desired, errors.New("unexpected positional arguments")
+	}
+	if command != "list" && desired.Name == "" {
+		return "", desired, errors.New("specify one forward name")
+	}
+	if command == "create" || command == "replace" {
+		if strings.TrimSpace(desired.Address) == "" || strings.TrimSpace(desired.NamespaceBase) == "" {
+			return "", desired, errors.New("specify both --address and --namespace-base")
+		}
+	}
+	if !validCoreURL(*coreURL) {
+		return "", desired, errors.New("set --core-url to an HTTP(S) management base URL without credentials, query, or fragment")
+	}
+
+	return *coreURL, desired, nil
+}
+
+func validCoreURL(value string) bool {
+	parsed, err := url.Parse(value)
+
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") &&
+		parsed.Hostname() != "" && parsed.User == nil && !strings.ContainsAny(value, "?#")
+}
+
+func list(ctx context.Context, stdout io.Writer, client *rhaf.Client) error {
+	forwards, err := client.List(ctx)
+	if err != nil {
+		return err
+	}
+	if len(forwards) == 0 {
+		_, err := fmt.Fprintln(stdout, "No forwards.")
+
+		return err
+	}
+	slices.SortFunc(forwards, func(a, b rhaf.ForwardSummary) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	const columnPadding = 2
+	table := tabwriter.NewWriter(stdout, 0, 0, columnPadding, ' ', 0)
+	_, _ = fmt.Fprintln(table, "NAME\tSTATE")
+	for _, forward := range forwards {
+		if _, err := fmt.Fprintf(table, "%q\t%s\n", forward.Name, forward.State); err != nil {
+			return err
+		}
+	}
+
+	return table.Flush()
+}
+
+func reportFailure(stderr io.Writer, command string, err error) int {
+	if err == nil {
+		return 0
+	}
+	hint := "Check --core-url and confirm the Core management listener serves the forward API."
+	var status *rhaf.StatusError
+	if (command == "create" || command == "replace") && errors.As(err, &status) {
+		switch status.Code {
+		case http.StatusBadRequest:
+			hint = "Check the forward name, --address, and --namespace-base."
+		case http.StatusAccepted, http.StatusConflict, http.StatusNotFound:
+			hint = "Use list and get to inspect the forward state before retrying."
+		}
+	}
+	_, _ = fmt.Fprintf(stderr, "rhaf-forward: %s failed: %v. %s\n", command, err, hint)
+
+	return exitFailure
+}
