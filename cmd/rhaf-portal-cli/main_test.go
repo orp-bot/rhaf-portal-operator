@@ -75,6 +75,29 @@ func TestReadCommands(t *testing.T) {
 	}
 }
 
+func TestHTTPSCertificateVerification(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != testCollection {
+			t.Errorf("request = %s %s, want GET %s", r.Method, r.URL.Path, testCollection)
+		}
+		_, _ = io.WriteString(w, `{"data":[],"error":null}`)
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	args := []string{"list", "--core-url", server.URL}
+	if code := run(t.Context(), args, &stdout, &stderr); code != 1 || stdout.Len() != 0 ||
+		!strings.Contains(stderr.String(), "certificate") {
+		t.Fatalf("default HTTPS exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+
+	stderr.Reset()
+	if code := run(t.Context(), append(args, "--insecure"), &stdout, &stderr); code != 0 ||
+		stdout.String() != "No forwards.\n" || stderr.Len() != 0 {
+		t.Errorf("opt-in HTTPS exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestInspectNamespaceReservation(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -284,6 +307,7 @@ func TestHelpAndUsageErrors(t *testing.T) {
 	}{
 		{"help", []string{"--help"}, 0, "rhaf-portal-cli create"},
 		{"missing Core URL", []string{"list"}, 2, "--core-url"},
+		{"insecure with HTTP", []string{"list", "--core-url", "http://127.0.0.1:8080", "--insecure"}, 2, "--insecure"},
 		{"missing name", []string{"get", "--core-url", "http://127.0.0.1:8080"}, 2, "name"},
 		{"missing write input", []string{"create", "tools", "--core-url", "http://127.0.0.1:8080", "--address", testAddress}, 2, "--namespace-base"},
 		{"unexpected write input", []string{"list", "--core-url", "http://127.0.0.1:8080", "--address", testAddress}, 2, "address"},

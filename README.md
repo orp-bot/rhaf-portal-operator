@@ -310,7 +310,7 @@ another declaration’s forward. A different namespace base produces an
 `ImmutableNamespaceBase` condition reason and the operator skips replacement.
 Endpoint deletion cleanup and periodic status refresh are tracked separately.
 
-## CLI
+## CLI for Portal Core
 
 ### Verify the lifecycle API
 
@@ -319,27 +319,36 @@ The operator uses the
 Build the manual test CLI with `make build`. Use a disposable Core deployment
 with the lifecycle routes enabled and two MCP endpoints that Core can reach.
 
-If the disposable deployment exposes the management listener over HTTPS, use
-its management ingress URL as `core_url`. The CLI verifies the ingress
-certificate using your system trust store. If it is signed by a private CA,
-add that CA to your trust store or use the port-forward below.
+If the disposable deployment has a management ingress, set `core_url` to
+its HTTPS URL. Use the management hostname from
+`spec.management.ingress.hosts`. The CLI verifies the server certificate by
+default.
 
-To use a port-forward, replace `rhaf-system` with the namespace of the
-disposable deployment and run this command in a dedicated terminal.
+```bash
+core_url=https://core-management.example.com
+./build/rhaf-portal-cli list --core-url "$core_url"
+```
+
+If the ingress uses an untrusted certificate, trust its CA or add
+`--insecure` to the command for disposable testing. This option disables
+server certificate verification for that command.
+
+If the deployment has no management ingress, use a port-forward. Replace
+`rhaf-system` with the namespace of the disposable deployment and run this
+command in a dedicated terminal.
 
 ```bash
 kubectl -n rhaf-system port-forward svc/rhaf-core-management 18080:management
 ```
 
-In a separate terminal, set `core_url` to the management URL. The example uses
-the port-forward. Replace the two MCP URLs with your endpoints. Keep the same
-namespace base during replacement.
+If you use the port-forward, set `core_url=http://127.0.0.1:18080` in the
+terminal where you run the CLI. Replace the two MCP URLs below with your
+endpoints. Keep the same namespace base during replacement.
 The CLI reads the current forward and carries its user labels and credential
 bindings into the replacement. Run the walkthrough without concurrent writes
 to the same forward.
 
 ```bash
-core_url=http://127.0.0.1:18080
 ./build/rhaf-portal-cli create demo --core-url "$core_url" \
   --address http://mcp-fixture:8080/mcp --namespace-base demo
 ./build/rhaf-portal-cli list --core-url "$core_url"

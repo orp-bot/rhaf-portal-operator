@@ -16,6 +16,8 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"k8s.io/client-go/transport"
+
 	"github.com/rhaf-ai/rhaf-portal-operator/internal/rhaf"
 )
 
@@ -34,6 +36,7 @@ Usage:
   rhaf-portal-cli replace NAME --core-url URL --address URL --namespace-base BASE
 
 --core-url selects the Core management listener.
+--insecure skips HTTPS certificate verification for disposable Core.
 --address is an MCP endpoint reachable from Core.
 --namespace-base is required for writes. Keep the same base when replacing.
 
@@ -58,7 +61,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	command := args[0]
-	coreURL, desired, err := parseArgs(command, args[1:])
+	options, err := parseArgs(command, args[1:])
 	if errors.Is(err, flag.ErrHelp) {
 		return printHelp(stdout, stderr)
 	}
@@ -68,7 +71,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	client := rhaf.New(coreURL, nil)
+	client, err := newClient(options)
+	if err != nil {
+		return reportFailure(stderr, command, err)
+	}
+	desired := options.forward
 	if command == "get" {
 		forward, err := client.Get(ctx, desired.Name)
 		if err != nil {
@@ -148,18 +155,26 @@ func reportAbsent(stderr io.Writer, name string) int {
 	return exitAbsent
 }
 
-func parseArgs(command string, args []string) (string, rhaf.ForwardRequest, error) {
-	var desired rhaf.ForwardRequest
+type commandOptions struct {
+	coreURL  string
+	insecure bool
+	forward  rhaf.ForwardRequest
+}
+
+func parseArgs(command string, args []string) (commandOptions, error) {
+	var options commandOptions
+	desired := &options.forward
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	coreURL := flags.String("core-url", "", "Core management base URL")
+	flags.StringVar(&options.coreURL, "core-url", "", "Core management base URL")
+	flags.BoolVar(&options.insecure, "insecure", false, "skip HTTPS certificate verification")
 	switch command {
 	case "create", "replace":
 		flags.StringVar(&desired.Address, "address", "", "MCP endpoint address")
 		flags.StringVar(&desired.NamespaceBase, "namespace-base", "", "namespace base")
 	case "list", "get":
 	default:
-		return "", desired, fmt.Errorf("unknown command %q", command)
+		return options, fmt.Errorf("unknown command %q", command)
 	}
 
 	// Accept NAME before flags as well as the flag package's flags-first form.
@@ -167,33 +182,48 @@ func parseArgs(command string, args []string) (string, rhaf.ForwardRequest, erro
 		desired.Name, args = args[0], args[1:]
 	}
 	if err := flags.Parse(args); err != nil {
-		return "", desired, err
+		return options, err
 	}
 	if command != "list" && desired.Name == "" && flags.NArg() == 1 {
 		desired.Name = flags.Arg(0)
 	} else if flags.NArg() != 0 {
-		return "", desired, errors.New("unexpected positional arguments")
+		return options, errors.New("unexpected positional arguments")
 	}
 	if command != "list" && desired.Name == "" {
-		return "", desired, errors.New("specify one forward name")
+		return options, errors.New("specify one forward name")
 	}
 	if command == "create" || command == "replace" {
 		if strings.TrimSpace(desired.Address) == "" || strings.TrimSpace(desired.NamespaceBase) == "" {
-			return "", desired, errors.New("specify both --address and --namespace-base")
+			return options, errors.New("specify both --address and --namespace-base")
 		}
 	}
-	if !validCoreURL(*coreURL) {
-		return "", desired, errors.New("set --core-url to an HTTP(S) management base URL without credentials, query, or fragment")
-	}
 
-	return *coreURL, desired, nil
+	return options, options.validateCoreURL()
 }
 
-func validCoreURL(value string) bool {
-	parsed, err := url.Parse(value)
+func (options commandOptions) validateCoreURL() error {
+	parsed, err := url.Parse(options.coreURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Hostname() == "" || parsed.User != nil || strings.ContainsAny(options.coreURL, "?#") {
+		return errors.New("set --core-url to an HTTP(S) management base URL without credentials, query, or fragment")
+	}
+	if options.insecure && parsed.Scheme != "https" {
+		return errors.New("--insecure requires an HTTPS --core-url")
+	}
 
-	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") &&
-		parsed.Hostname() != "" && parsed.User == nil && !strings.ContainsAny(value, "?#")
+	return nil
+}
+
+func newClient(options commandOptions) (*rhaf.Client, error) {
+	if !options.insecure {
+		return rhaf.New(options.coreURL, nil), nil
+	}
+	httpTransport, err := transport.New(&transport.Config{TLS: transport.TLSConfig{Insecure: true}})
+	if err != nil {
+		return nil, fmt.Errorf("configure HTTPS transport: %w", err)
+	}
+
+	return rhaf.New(options.coreURL, &http.Client{Transport: httpTransport}), nil
 }
 
 func list(ctx context.Context, stdout io.Writer, client *rhaf.Client) error {
