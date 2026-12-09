@@ -330,18 +330,18 @@ to the same forward.
 
 ```bash
 core_url=http://127.0.0.1:18080
-./build/rhaf-forward create demo --core-url "$core_url" \
+./build/rhaf-portal-cli create demo --core-url "$core_url" \
   --address http://mcp-fixture:8080/mcp --namespace-base demo
-./build/rhaf-forward list --core-url "$core_url"
-./build/rhaf-forward get demo --core-url "$core_url"
-./build/rhaf-forward replace demo --core-url "$core_url" \
+./build/rhaf-portal-cli list --core-url "$core_url"
+./build/rhaf-portal-cli get demo --core-url "$core_url"
+./build/rhaf-portal-cli replace demo --core-url "$core_url" \
   --address http://mcp-fixture-v2:8080/mcp --namespace-base demo
 ```
 
 `list` shows forward names and lifecycle states, including namespace-only
 reservations. `get` and `replace` exit with code 3 when they confirm absence. Request
 failures exit with code 1, and invalid arguments exit with code 2. Run
-`./build/rhaf-forward --help` for examples. Discard the Core instance and its
+`./build/rhaf-portal-cli --help` for examples. Discard the Core instance and its
 data after the walkthrough.
 
 The Go tests simulate Core responses. To run the lifecycle integration test

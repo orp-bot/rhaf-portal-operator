@@ -28,20 +28,20 @@ const (
 const help = `Test the Portal Core forward API.
 
 Usage:
-  rhaf-forward list --core-url URL
-  rhaf-forward get NAME --core-url URL
-  rhaf-forward create NAME --core-url URL --address URL --namespace-base BASE
-  rhaf-forward replace NAME --core-url URL --address URL --namespace-base BASE
+  rhaf-portal-cli list --core-url URL
+  rhaf-portal-cli get NAME --core-url URL
+  rhaf-portal-cli create NAME --core-url URL --address URL --namespace-base BASE
+  rhaf-portal-cli replace NAME --core-url URL --address URL --namespace-base BASE
 
 --core-url selects the Core management listener.
 --address is an MCP endpoint reachable from Core.
 --namespace-base is required for writes. Keep the same base when replacing.
 
 Examples:
-  rhaf-forward list --core-url http://127.0.0.1:18080
-  rhaf-forward get demo --core-url http://127.0.0.1:18080
-  rhaf-forward create demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture:8080/mcp --namespace-base demo
-  rhaf-forward replace demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture-v2:8080/mcp --namespace-base demo
+  rhaf-portal-cli list --core-url http://127.0.0.1:18080
+  rhaf-portal-cli get demo --core-url http://127.0.0.1:18080
+  rhaf-portal-cli create demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture:8080/mcp --namespace-base demo
+  rhaf-portal-cli replace demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture-v2:8080/mcp --namespace-base demo
 
 Exit codes: 0 success, 1 request or output failure, 2 invalid usage, 3 forward confirmed absent.
 `
@@ -67,7 +67,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "rhaf-forward: %v. Run rhaf-forward --help for usage.\n", err)
+		_, _ = fmt.Fprintf(stderr, "rhaf-portal-cli: %v. Run rhaf-portal-cli --help for usage.\n", err)
 
 		return exitUsage
 	}
@@ -136,7 +136,7 @@ func replace(ctx context.Context, client *rhaf.Client, desired rhaf.ForwardReque
 }
 
 func reportAbsent(stderr io.Writer, name string) int {
-	_, _ = fmt.Fprintf(stderr, "rhaf-forward: forward %q is absent. Use list to see existing forwards.\n", name)
+	_, _ = fmt.Fprintf(stderr, "rhaf-portal-cli: forward %q is absent. Use list to see existing forwards.\n", name)
 
 	return exitAbsent
 }
@@ -232,7 +232,7 @@ func reportFailure(stderr io.Writer, command string, err error) int {
 			}
 		}
 	}
-	_, _ = fmt.Fprintf(stderr, "rhaf-forward: %s failed: %v. %s\n", command, err, hint)
+	_, _ = fmt.Fprintf(stderr, "rhaf-portal-cli: %s failed: %v. %s\n", command, err, hint)
 
 	return exitFailure
 }

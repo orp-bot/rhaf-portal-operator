@@ -58,7 +58,7 @@ openshift_push = CONTAINER_TOOL='$(CONTAINER_TOOL)' OPENSHIFT_NAMESPACE='$(HELM_
 build:
 	mkdir -p build
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags='-s -w' -o build/rhaf-portal-operator ./cmd/rhaf-portal-operator
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags='-s -w' -o build/rhaf-forward ./cmd/rhaf-forward
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags='-s -w' -o build/rhaf-portal-cli ./cmd/rhaf-portal-cli
 
 run:
 	$(GO) run ./cmd/rhaf-portal-operator

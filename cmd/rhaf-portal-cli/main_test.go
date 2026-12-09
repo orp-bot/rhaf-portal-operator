@@ -251,7 +251,7 @@ func TestHelpAndUsageErrors(t *testing.T) {
 		exit int
 		want string
 	}{
-		{"help", []string{"--help"}, 0, "rhaf-forward create"},
+		{"help", []string{"--help"}, 0, "rhaf-portal-cli create"},
 		{"missing Core URL", []string{"list"}, 2, "--core-url"},
 		{"missing name", []string{"get", "--core-url", "http://127.0.0.1:8080"}, 2, "name"},
 		{"missing write input", []string{"create", "tools", "--core-url", "http://127.0.0.1:8080", "--address", testAddress}, 2, "--namespace-base"},
