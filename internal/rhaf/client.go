@@ -62,6 +62,18 @@ type Forward struct {
 	State          string `json:"state"`
 }
 
+// UserLabels copies the labels that Core accepts in a write request.
+func (forward *Forward) UserLabels() map[string]string {
+	labels := make(map[string]string)
+	for key, value := range forward.Labels {
+		if !strings.HasPrefix(key, internalLabelPrefix) {
+			labels[key] = value
+		}
+	}
+
+	return labels
+}
+
 // Matches reports whether the stored desired configuration equals this request.
 func (request ForwardRequest) Matches(current *Forward) bool {
 	if request.Name != current.Name || request.Address != current.Address || request.NamespaceBase != current.NamespaceBase ||

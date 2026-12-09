@@ -43,8 +43,10 @@ Examples:
   rhaf-forward create demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture:8080/mcp --namespace-base demo
   rhaf-forward replace demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture-v2:8080/mcp --namespace-base demo
 
-Exit codes: 0 success, 1 request or output failure, 2 invalid usage, 3 forward confirmed absent by get.
+Exit codes: 0 success, 1 request or output failure, 2 invalid usage, 3 forward confirmed absent.
 `
+
+var errForwardAbsent = errors.New("forward is absent")
 
 func main() {
 	os.Exit(run(context.Background(), os.Args[1:], os.Stdout, os.Stderr))
@@ -77,9 +79,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return reportFailure(stderr, command, err)
 		}
 		if forward == nil {
-			_, _ = fmt.Fprintf(stderr, "rhaf-forward: forward %q is absent. Use list to see existing forwards.\n", desired.Name)
-
-			return exitAbsent
+			return reportAbsent(stderr, desired.Name)
 		}
 
 		_, err = fmt.Fprintf(stdout, "Name: %q\nState: %s\nAddress: %q\nNamespace base: %q\n",
@@ -94,13 +94,51 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "create":
 		err = client.Create(ctx, desired)
 	case "replace":
-		err = client.Replace(ctx, desired)
+		err = replace(ctx, client, desired)
+		if errors.Is(err, errForwardAbsent) {
+			return reportAbsent(stderr, desired.Name)
+		}
 	}
 	if err == nil && command != "list" {
 		_, err = fmt.Fprintf(stdout, "%s %q: %s\n", command, desired.Name, rhaf.StateActive)
 	}
 
 	return reportFailure(stderr, command, err)
+}
+
+func replace(ctx context.Context, client *rhaf.Client, desired rhaf.ForwardRequest) error {
+	current, err := client.Get(ctx, desired.Name)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return errForwardAbsent
+	}
+	desired.Labels = current.UserLabels()
+	desired.CredentialBindings = current.CredentialBindings
+
+	err = client.Replace(ctx, desired)
+	var status *rhaf.StatusError
+	if !errors.As(err, &status) || status.Code != http.StatusNotFound {
+		return err
+	}
+	// The forward can disappear after the first read. An item 404 alone
+	// can also come from a missing route, so use Get's absence check again.
+	current, readErr := client.Get(ctx, desired.Name)
+	if readErr != nil {
+		return fmt.Errorf("%w; could not verify absence: %w", err, readErr)
+	}
+	if current == nil {
+		return errForwardAbsent
+	}
+
+	return err
+}
+
+func reportAbsent(stderr io.Writer, name string) int {
+	_, _ = fmt.Fprintf(stderr, "rhaf-forward: forward %q is absent. Use list to see existing forwards.\n", name)
+
+	return exitAbsent
 }
 
 func parseArgs(command string, args []string) (string, rhaf.ForwardRequest, error) {
@@ -188,6 +226,10 @@ func reportFailure(stderr io.Writer, command string, err error) int {
 			hint = "Check the forward name, --address, and --namespace-base."
 		case http.StatusAccepted, http.StatusConflict, http.StatusNotFound:
 			hint = "Use list and get to inspect the forward state before retrying."
+		case http.StatusBadGateway:
+			if command == "replace" && status.Method == http.MethodPut {
+				hint = "Check that Core can reach the MCP endpoint in --address and complete discovery."
+			}
 		}
 	}
 	_, _ = fmt.Fprintf(stderr, "rhaf-forward: %s failed: %v. %s\n", command, err, hint)

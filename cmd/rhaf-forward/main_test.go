@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -74,6 +75,9 @@ func TestReadCommands(t *testing.T) {
 }
 
 func TestWriteCommands(t *testing.T) {
+	const configuredForward = `{"name":"tools","address":"http://upstream.example.test/mcp","namespaceBase":"demo",
+		"registrationId":"id-1","labels":{"team":"testing","rhaf.internal/state":"active"},
+		"credentialBindings":{"discovery":"discovery-ref","invocation":"invocation-ref"},"state":"active"}`
 	for _, tc := range []struct {
 		command, method, path string
 		status                int
@@ -83,16 +87,28 @@ func TestWriteCommands(t *testing.T) {
 	} {
 		t.Run(tc.command, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.command == "replace" && r.Method == http.MethodGet && r.URL.Path == tc.path {
+					_, _ = fmt.Fprintf(w, `{"data":%s,"error":null}`,
+						strings.Replace(configuredForward, testAddress, "http://previous.example.test/mcp", 1))
+
+					return
+				}
 				if r.Method != tc.method || r.URL.Path != tc.path || r.Header.Get("Content-Type") != "application/json" {
 					t.Errorf("request = %s %s (%s), want %s %s (application/json)", r.Method, r.URL.Path, r.Header.Get("Content-Type"), tc.method, tc.path)
 				}
-				want := map[string]string{"name": "tools", "address": testAddress, "namespaceBase": "demo"}
-				var body map[string]string
+				want := map[string]any{"name": "tools", "address": testAddress, "namespaceBase": "demo"}
+				response := testForward
+				if tc.command == "replace" {
+					want["labels"] = map[string]any{"team": "testing"}
+					want["credentialBindings"] = map[string]any{"discovery": "discovery-ref", "invocation": "invocation-ref"}
+					response = configuredForward
+				}
+				var body map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !reflect.DeepEqual(body, want) {
 					t.Errorf("request body = %v, want %v, decode error = %v", body, want, err)
 				}
 				w.WriteHeader(tc.status)
-				_, _ = fmt.Fprintf(w, `{"data":%s,"error":null}`, testForward)
+				_, _ = fmt.Fprintf(w, `{"data":%s,"error":null}`, response)
 			}))
 			defer server.Close()
 
@@ -101,6 +117,71 @@ func TestWriteCommands(t *testing.T) {
 			code := run(t.Context(), args, &stdout, &stderr)
 			if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), "tools") || !strings.Contains(stdout.String(), "active") {
 				t.Errorf("exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+func TestReplaceFailures(t *testing.T) {
+	const missing = `{"data":null,"error":"not found"}`
+	for _, tc := range []struct {
+		name             string
+		putStatus        int
+		collectionStatus int
+		exit             int
+		hint             string
+	}{
+		{"absent before write", 0, http.StatusOK, 3, "is absent"},
+		{"absent after write", http.StatusNotFound, http.StatusOK, 3, "is absent"},
+		{"missing collection route", http.StatusNotFound, http.StatusNotFound, 1, "HTTP 404"},
+		{"discovery failed", http.StatusBadGateway, 0, 1, "Check that Core can reach the MCP endpoint in --address and complete discovery."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var puts, collectionReads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == testCollection+"/tools":
+					if tc.putStatus != 0 && puts.Load() == 0 {
+						_, _ = fmt.Fprintf(w, `{"data":%s,"error":null}`, testForward)
+
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, missing)
+				case r.Method == http.MethodPut && r.URL.Path == testCollection+"/tools" && tc.putStatus != 0:
+					puts.Add(1)
+					w.WriteHeader(tc.putStatus)
+					if tc.putStatus == http.StatusNotFound {
+						_, _ = io.WriteString(w, missing)
+					} else {
+						_, _ = io.WriteString(w, `{"data":null,"error":"replacement discovery failed"}`)
+					}
+				case r.Method == http.MethodGet && r.URL.Path == testCollection && tc.collectionStatus != 0:
+					collectionReads.Add(1)
+					w.WriteHeader(tc.collectionStatus)
+					if tc.collectionStatus == http.StatusOK {
+						_, _ = io.WriteString(w, `{"data":[],"error":null}`)
+					} else {
+						_, _ = io.WriteString(w, missing)
+					}
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer server.Close()
+
+			args := []string{"replace", "tools", "--core-url", server.URL, "--address", testAddress, "--namespace-base", "demo"}
+			var stdout, stderr bytes.Buffer
+			code := run(t.Context(), args, &stdout, &stderr)
+			if code != tc.exit || stdout.Len() != 0 || !strings.Contains(stderr.String(), tc.hint) {
+				t.Errorf("exit = %d, stdout = %q, stderr = %q, want exit %d and hint %q", code, stdout.String(), stderr.String(), tc.exit, tc.hint)
+			}
+			if got := puts.Load(); got > 1 || (got == 1) != (tc.putStatus != 0) {
+				t.Errorf("PUT requests = %d, want one only if preflight found a forward", got)
+			}
+			if got := collectionReads.Load(); got > 1 || (got == 1) != (tc.collectionStatus != 0) {
+				t.Errorf("collection GET requests = %d, want one only for a 404 verification", got)
 			}
 		})
 	}

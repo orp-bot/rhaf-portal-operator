@@ -324,6 +324,9 @@ kubectl -n rhaf-system port-forward svc/rhaf-core-management 18080:management
 
 In another terminal, run the commands below. Replace the two MCP URLs with
 your endpoints. Keep the same namespace base during replacement.
+The CLI reads the current forward and carries its user labels and credential
+bindings into the replacement. Run the walkthrough without concurrent writes
+to the same forward.
 
 ```bash
 core_url=http://127.0.0.1:18080
@@ -336,7 +339,7 @@ core_url=http://127.0.0.1:18080
 ```
 
 `list` shows forward names and lifecycle states, including namespace-only
-reservations. `get` exits with code 3 when Core confirms absence. Request
+reservations. `get` and `replace` exit with code 3 when they confirm absence. Request
 failures exit with code 1, and invalid arguments exit with code 2. Run
 `./build/rhaf-forward --help` for examples. Discard the Core instance and its
 data after the walkthrough.
