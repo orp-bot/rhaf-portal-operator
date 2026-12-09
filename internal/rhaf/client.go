@@ -62,18 +62,6 @@ type Forward struct {
 	State          string `json:"state"`
 }
 
-// UserLabels copies the labels that Core accepts in a write request.
-func (forward *Forward) UserLabels() map[string]string {
-	labels := make(map[string]string)
-	for key, value := range forward.Labels {
-		if !strings.HasPrefix(key, internalLabelPrefix) {
-			labels[key] = value
-		}
-	}
-
-	return labels
-}
-
 // Matches reports whether the stored desired configuration equals this request.
 func (request ForwardRequest) Matches(current *Forward) bool {
 	if request.Name != current.Name || request.Address != current.Address || request.NamespaceBase != current.NamespaceBase ||
@@ -286,7 +274,7 @@ func (c *Client) request(ctx context.Context, method, endpoint, name string, sta
 		return nil, &StatusError{Method: method, Code: response.StatusCode}
 	}
 
-	forward, err := readForward(response.Body, name)
+	forward, err := readForward(response.Body, name, method == http.MethodGet)
 	if err != nil {
 		logger.Info("  response has invalid forward data", "reason", err.Error())
 
@@ -387,7 +375,7 @@ func isMissingEnvelope(body io.Reader) bool {
 	return json.Unmarshal(envelope.Error, &message) == nil && message != ""
 }
 
-func readForward(body io.Reader, name string) (*Forward, error) {
+func readForward(body io.Reader, name string, allowReservation bool) (*Forward, error) {
 	envelope, err := readEnvelope(body)
 	if err != nil {
 		return nil, err
@@ -395,10 +383,11 @@ func readForward(body io.Reader, name string) (*Forward, error) {
 	var data struct {
 		Forward
 
+		Address  *string             `json:"address"`
 		Bindings *CredentialBindings `json:"credentialBindings"`
 	}
 	if string(envelope.Error) != "null" || json.Unmarshal(envelope.Data, &data) != nil ||
-		data.Name != name || data.Address == "" || data.NamespaceBase == "" || data.RegistrationID == "" ||
+		data.Name != name || data.Address == nil || data.NamespaceBase == "" || data.RegistrationID == "" ||
 		data.Labels == nil || data.Bindings == nil {
 		return nil, errors.New("invalid forward data")
 	}
@@ -406,9 +395,17 @@ func readForward(body io.Reader, name string) (*Forward, error) {
 	if !validForwardState(data.State) {
 		return nil, errors.New("invalid forward state")
 	}
+	if *data.Address == "" && (!allowReservation || !reservationState(data.State)) {
+		return nil, errors.New("forward address is empty")
+	}
+	data.Forward.Address = *data.Address
 	data.CredentialBindings = *data.Bindings
 
 	return &data.Forward, nil
+}
+
+func reservationState(state string) bool {
+	return state == StateRegistering || state == StateFailedRegistrationCleanup || state == StateDeleting
 }
 
 func validForwardState(state string) bool {

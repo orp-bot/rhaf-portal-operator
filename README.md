@@ -20,8 +20,9 @@ make fmt-check
 make check
 ```
 
-`make build` writes `build/rhaf-portal-operator`. `make test` runs Go tests and
-`go vet`. To check against a running Core, see [Verify the lifecycle API](#verify-the-lifecycle-api).
+`make build` writes `build/rhaf-portal-operator` and `build/rhaf-portal-cli`.
+`make test` runs Go tests and `go vet`. To check against a running Core, see
+[Verify the lifecycle API](#verify-the-lifecycle-api).
 
 Generate the API artifacts after changing API files or types:
 
@@ -309,21 +310,30 @@ another declaration’s forward. A different namespace base produces an
 `ImmutableNamespaceBase` condition reason and the operator skips replacement.
 Endpoint deletion cleanup and periodic status refresh are tracked separately.
 
+## CLI
+
 ### Verify the lifecycle API
 
 The operator uses the
 [Core lifecycle contract](https://github.com/rhaf-ai/rhaf-portal-core/blob/05ba96e38b7873af60ded48584f2bcecfeb750dd/crates/rhaf-api/openapi.json).
 Build the manual test CLI with `make build`. Use a disposable Core deployment
 with the lifecycle routes enabled and two MCP endpoints that Core can reach.
-In one terminal, forward the management port. Replace `rhaf-system` with the
-namespace of the disposable deployment.
+
+If the disposable deployment exposes the management listener over HTTPS, use
+its management ingress URL as `core_url`. The CLI verifies the ingress
+certificate using your system trust store. If it is signed by a private CA,
+add that CA to your trust store or use the port-forward below.
+
+To use a port-forward, replace `rhaf-system` with the namespace of the
+disposable deployment and run this command in a dedicated terminal.
 
 ```bash
 kubectl -n rhaf-system port-forward svc/rhaf-core-management 18080:management
 ```
 
-In another terminal, run the commands below. Replace the two MCP URLs with
-your endpoints. Keep the same namespace base during replacement.
+In a separate terminal, set `core_url` to the management URL. The example uses
+the port-forward. Replace the two MCP URLs with your endpoints. Keep the same
+namespace base during replacement.
 The CLI reads the current forward and carries its user labels and credential
 bindings into the replacement. Run the walkthrough without concurrent writes
 to the same forward.
@@ -339,7 +349,8 @@ core_url=http://127.0.0.1:18080
 ```
 
 `list` shows forward names and lifecycle states, including namespace-only
-reservations. `get` and `replace` exit with code 3 when they confirm absence. Request
+reservations. Use `get` to inspect a reservation before it has an MCP address.
+`get` and `replace` exit with code 3 when they confirm absence. Request or output
 failures exit with code 1, and invalid arguments exit with code 2. Run
 `./build/rhaf-portal-cli --help` for examples. Discard the Core instance and its
 data after the walkthrough.

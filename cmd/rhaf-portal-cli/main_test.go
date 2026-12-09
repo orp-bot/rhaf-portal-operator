@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,18 +23,18 @@ const (
 	testForward    = `{"name":"tools","address":"http://upstream.example.test/mcp","namespaceBase":"demo",
 		"conventionalNamespace":"demo-all","progressiveNamespace":"demo-progressive","registrationId":"id-1",
 		"labels":{},"credentialBindings":{},"state":"active","available":null,"message":null}`
+	testReservation = `{"name":"cleanup","address":"","namespaceBase":"reserved",
+		"conventionalNamespace":"reserved-all","progressiveNamespace":"reserved-progressive","registrationId":"id-2",
+		"labels":{},"credentialBindings":{},"state":"failedRegistrationCleanup","available":null,"message":null}`
 )
 
 func TestReadCommands(t *testing.T) {
-	const reservation = `{"name":"cleanup","address":"","namespaceBase":"reserved",
-		"conventionalNamespace":"reserved-all","progressiveNamespace":"reserved-progressive","registrationId":"id-2",
-		"labels":{},"credentialBindings":{},"state":"failedRegistrationCleanup","available":null,"message":null}`
 	for _, tc := range []struct {
 		command, path, data string
 		want                []string
 	}{
 		{
-			command: "list", path: testCollection, data: "[" + testForward + "," + reservation + "]",
+			command: "list", path: testCollection, data: "[" + testForward + "," + testReservation + "]",
 			want: []string{"NAME", "STATE", "cleanup", "failedRegistrationCleanup", "tools", "active"},
 		},
 		{
@@ -74,9 +75,39 @@ func TestReadCommands(t *testing.T) {
 	}
 }
 
+func TestInspectNamespaceReservation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == testCollection:
+			_, _ = fmt.Fprintf(w, `{"data":[%s],"error":null}`, testReservation)
+		case r.Method == http.MethodGet && r.URL.Path == testCollection+"/cleanup":
+			_, _ = fmt.Fprintf(w, `{"data":%s,"error":null}`, testReservation)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"list", "--core-url", server.URL}, &stdout, &stderr); code != 0 ||
+		stderr.Len() != 0 || !strings.Contains(stdout.String(), "cleanup") ||
+		!strings.Contains(stdout.String(), "failedRegistrationCleanup") {
+		t.Fatalf("list exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	if code := run(t.Context(), []string{"get", "cleanup", "--core-url", server.URL}, &stdout, &stderr); code != 0 ||
+		stderr.Len() != 0 || !strings.Contains(stdout.String(), `Name: "cleanup"`) ||
+		!strings.Contains(stdout.String(), "State: failedRegistrationCleanup") ||
+		!strings.Contains(stdout.String(), `Namespace base: "reserved"`) {
+		t.Errorf("get exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+	}
+}
+
 func TestWriteCommands(t *testing.T) {
 	const configuredForward = `{"name":"tools","address":"http://upstream.example.test/mcp","namespaceBase":"demo",
-		"registrationId":"id-1","labels":{"team":"testing","rhaf.internal/state":"active"},
+		"registrationId":"id-1","labels":{"team":"testing","rhaf.internal/team":"other"},
 		"credentialBindings":{"discovery":"discovery-ref","invocation":"invocation-ref"},"state":"active"}`
 	for _, tc := range []struct {
 		command, method, path string
@@ -99,7 +130,7 @@ func TestWriteCommands(t *testing.T) {
 				want := map[string]any{"name": "tools", "address": testAddress, "namespaceBase": "demo"}
 				response := testForward
 				if tc.command == "replace" {
-					want["labels"] = map[string]any{"team": "testing"}
+					want["labels"] = map[string]any{"team": "testing", "rhaf.internal/team": "other"}
 					want["credentialBindings"] = map[string]any{"discovery": "discovery-ref", "invocation": "invocation-ref"}
 					response = configuredForward
 				}
@@ -267,6 +298,32 @@ func TestHelpAndUsageErrors(t *testing.T) {
 			}
 			if code != tc.exit || !strings.Contains(output, tc.want) || other != "" {
 				t.Errorf("exit = %d, want %d, stdout = %q, stderr = %q, want %q", code, tc.exit, stdout.String(), stderr.String(), tc.want)
+			}
+		})
+	}
+}
+
+type failingOutput struct{}
+
+func (failingOutput) Write([]byte) (int, error) {
+	return 0, errors.New("test stdout write failure")
+}
+
+func TestHelpReportsOutputFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"implicit help", nil},
+		{"global help", []string{"--help"}},
+		{"subcommand help", []string{"list", "--help"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			code := run(t.Context(), tc.args, failingOutput{}, &stderr)
+			if code != 1 || !strings.Contains(stderr.String(), "help") ||
+				!strings.Contains(stderr.String(), "test stdout write failure") {
+				t.Errorf("exit = %d, stderr = %q", code, stderr.String())
 			}
 		})
 	}

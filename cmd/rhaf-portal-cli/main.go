@@ -54,17 +54,13 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || slices.Contains([]string{"help", "-h", "--help"}, args[0]) {
-		_, _ = io.WriteString(stdout, help)
-
-		return 0
+		return printHelp(stdout, stderr)
 	}
 
 	command := args[0]
 	coreURL, desired, err := parseArgs(command, args[1:])
 	if errors.Is(err, flag.ErrHelp) {
-		_, _ = io.WriteString(stdout, help)
-
-		return 0
+		return printHelp(stdout, stderr)
 	}
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "rhaf-portal-cli: %v. Run rhaf-portal-cli --help for usage.\n", err)
@@ -106,6 +102,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return reportFailure(stderr, command, err)
 }
 
+func printHelp(stdout, stderr io.Writer) int {
+	if _, err := io.WriteString(stdout, help); err != nil {
+		_, _ = fmt.Fprintf(stderr, "rhaf-portal-cli: could not write help: %v. Check stdout or its redirection.\n", err)
+
+		return exitFailure
+	}
+
+	return 0
+}
+
 func replace(ctx context.Context, client *rhaf.Client, desired rhaf.ForwardRequest) error {
 	current, err := client.Get(ctx, desired.Name)
 	if err != nil {
@@ -114,7 +120,8 @@ func replace(ctx context.Context, client *rhaf.Client, desired rhaf.ForwardReque
 	if current == nil {
 		return errForwardAbsent
 	}
-	desired.Labels = current.UserLabels()
+	// Core already omits its lifecycle labels from the read response.
+	desired.Labels = current.Labels
 	desired.CredentialBindings = current.CredentialBindings
 
 	err = client.Replace(ctx, desired)

@@ -72,6 +72,9 @@ func TestGetRequiresContractResponse(t *testing.T) {
 		{name: "invalid missing envelope", status: http.StatusNotFound, body: `{"error":"Registration not found"}`, wantError: true},
 		{name: "redirect", status: http.StatusFound, wantError: true},
 		{name: "wrong name", status: http.StatusOK, body: strings.Replace(activeForward, "kafka-dev-mcp", "other-mcp", 1), wantError: true},
+		{name: "empty active address", status: http.StatusOK, body: strings.Replace(activeForward, "http://kafka-mcp.kafka-dev.svc:8080/mcp", "", 1), wantError: true},
+		{name: "missing reservation address", status: http.StatusOK, wantError: true,
+			body: strings.ReplaceAll(strings.Replace(activeForward, `"active"`, `"registering"`, 1), `"address"`, `"wrongField"`)},
 		{name: "missing bindings", status: http.StatusOK, body: strings.Replace(activeForward, `"credentialBindings"`, `"wrongField"`, 1), wantError: true},
 		{name: "oversize response", status: http.StatusOK, body: activeForward + strings.Repeat(" ", maxResponseSize), wantError: true},
 	} {
@@ -171,6 +174,10 @@ func TestWriteUsesContractAndChecksResult(t *testing.T) {
 		{
 			name: "unexpected configuration", method: http.MethodPut, path: "/api/rhaf/v1/forwards/kafka-dev-mcp", status: http.StatusOK,
 			body: strings.Replace(activeForward, "kafka-token", "other-token", 1), wantError: true,
+		},
+		{
+			name: "empty address on successful write status", method: http.MethodPut, path: "/api/rhaf/v1/forwards/kafka-dev-mcp", status: http.StatusOK,
+			body: strings.Replace(activeForward, "http://kafka-mcp.kafka-dev.svc:8080/mcp", "", 1), wantError: true,
 		},
 		{
 			name: "pending cleanup", method: http.MethodPost, path: "/api/rhaf/v1/forwards", status: http.StatusAccepted,
