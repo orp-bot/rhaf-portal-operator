@@ -75,6 +75,38 @@ func TestReadCommands(t *testing.T) {
 	}
 }
 
+func TestGetArgumentOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name, forwardName string
+		args              []string
+	}{
+		{"flag before command", "tools", []string{"--core-url", "CORE_URL", "get", "tools"}},
+		{"flag before name", "tools", []string{"get", "--core-url", "CORE_URL", "tools"}},
+		{"terminator before flag-like name", "--tools", []string{"get", "--core-url", "CORE_URL", "--", "--tools"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != testCollection+"/"+tc.forwardName {
+					t.Errorf("request = %s %s, want GET %s/%s", r.Method, r.URL.Path, testCollection, tc.forwardName)
+				}
+				_, _ = fmt.Fprintf(w, `{"data":%s,"error":null}`, strings.Replace(testForward, "tools", tc.forwardName, 1))
+			}))
+			defer server.Close()
+
+			for i, arg := range tc.args {
+				if arg == "CORE_URL" {
+					tc.args[i] = server.URL
+				}
+			}
+			var stdout, stderr bytes.Buffer
+			if code := run(t.Context(), tc.args, &stdout, &stderr); code != 0 || stderr.Len() != 0 ||
+				!strings.Contains(stdout.String(), fmt.Sprintf("Name: %q", tc.forwardName)) {
+				t.Errorf("exit = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
 func TestHTTPSCertificateVerification(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != testCollection {
@@ -133,11 +165,11 @@ func TestWriteCommands(t *testing.T) {
 		"registrationId":"id-1","labels":{"team":"testing","rhaf.internal/team":"other"},
 		"credentialBindings":{"discovery":"discovery-ref","invocation":"invocation-ref"},"state":"active"}`
 	for _, tc := range []struct {
-		command, method, path string
-		status                int
+		command, method, path, namespaceBase string
+		status                               int
 	}{
-		{"create", http.MethodPost, testCollection, http.StatusCreated},
-		{"replace", http.MethodPut, testCollection + "/tools", http.StatusOK},
+		{"create", http.MethodPost, testCollection, "list", http.StatusCreated},
+		{"replace", http.MethodPut, testCollection + "/tools", "demo", http.StatusOK},
 	} {
 		t.Run(tc.command, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -150,8 +182,8 @@ func TestWriteCommands(t *testing.T) {
 				if r.Method != tc.method || r.URL.Path != tc.path || r.Header.Get("Content-Type") != "application/json" {
 					t.Errorf("request = %s %s (%s), want %s %s (application/json)", r.Method, r.URL.Path, r.Header.Get("Content-Type"), tc.method, tc.path)
 				}
-				want := map[string]any{"name": "tools", "address": testAddress, "namespaceBase": "demo"}
-				response := testForward
+				want := map[string]any{"name": "tools", "address": testAddress, "namespaceBase": tc.namespaceBase}
+				response := strings.Replace(testForward, `"namespaceBase":"demo"`, `"namespaceBase":"`+tc.namespaceBase+`"`, 1)
 				if tc.command == "replace" {
 					want["labels"] = map[string]any{"team": "testing", "rhaf.internal/team": "other"}
 					want["credentialBindings"] = map[string]any{"discovery": "discovery-ref", "invocation": "invocation-ref"}
@@ -166,7 +198,7 @@ func TestWriteCommands(t *testing.T) {
 			}))
 			defer server.Close()
 
-			args := []string{tc.command, "tools", "--core-url", server.URL, "--address", testAddress, "--namespace-base", "demo"}
+			args := []string{"--namespace-base", tc.namespaceBase, tc.command, "--address=" + testAddress, "tools", "--core-url", server.URL}
 			var stdout, stderr bytes.Buffer
 			code := run(t.Context(), args, &stdout, &stderr)
 			if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), "tools") || !strings.Contains(stdout.String(), "active") {
@@ -309,6 +341,7 @@ func TestHelpAndUsageErrors(t *testing.T) {
 		{"missing Core URL", []string{"list"}, 2, "--core-url"},
 		{"insecure with HTTP", []string{"list", "--core-url", "http://127.0.0.1:8080", "--insecure"}, 2, "--insecure"},
 		{"missing name", []string{"get", "--core-url", "http://127.0.0.1:8080"}, 2, "name"},
+		{"missing name after leading flag", []string{"--core-url", "http://127.0.0.1:8080", "get"}, 2, "name"},
 		{"missing write input", []string{"create", "tools", "--core-url", "http://127.0.0.1:8080", "--address", testAddress}, 2, "--namespace-base"},
 		{"unexpected write input", []string{"list", "--core-url", "http://127.0.0.1:8080", "--address", testAddress}, 2, "address"},
 	} {

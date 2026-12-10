@@ -326,7 +326,7 @@ default.
 
 ```bash
 core_url=https://core-management.example.com
-./build/rhaf-portal-cli list --core-url "$core_url"
+./build/rhaf-portal-cli --core-url "$core_url" list
 ```
 
 If the ingress uses an untrusted certificate, trust its CA or add
@@ -348,10 +348,13 @@ The CLI reads the current forward and carries its user labels and credential
 bindings into the replacement. Run the walkthrough without concurrent writes
 to the same forward.
 
+You can place flags before or after the command or forward name. Keep the
+command before the forward name.
+
 ```bash
 ./build/rhaf-portal-cli create demo --core-url "$core_url" \
   --address http://mcp-fixture:8080/mcp --namespace-base demo
-./build/rhaf-portal-cli list --core-url "$core_url"
+./build/rhaf-portal-cli --core-url "$core_url" list
 ./build/rhaf-portal-cli get demo --core-url "$core_url"
 ./build/rhaf-portal-cli replace demo --core-url "$core_url" \
   --address http://mcp-fixture-v2:8080/mcp --namespace-base demo

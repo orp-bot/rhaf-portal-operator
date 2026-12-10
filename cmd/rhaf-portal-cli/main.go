@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/spf13/pflag"
 	"k8s.io/client-go/transport"
 
 	"github.com/rhaf-ai/rhaf-portal-operator/internal/rhaf"
@@ -39,9 +39,10 @@ Usage:
 --insecure skips HTTPS certificate verification for disposable Core.
 --address is an MCP endpoint reachable from Core.
 --namespace-base is required for writes. Keep the same base when replacing.
+Place flags before or after the command or forward name.
 
 Examples:
-  rhaf-portal-cli list --core-url http://127.0.0.1:18080
+  rhaf-portal-cli --core-url http://127.0.0.1:18080 list
   rhaf-portal-cli get demo --core-url http://127.0.0.1:18080
   rhaf-portal-cli create demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture:8080/mcp --namespace-base demo
   rhaf-portal-cli replace demo --core-url http://127.0.0.1:18080 --address http://mcp-fixture-v2:8080/mcp --namespace-base demo
@@ -56,13 +57,12 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || slices.Contains([]string{"help", "-h", "--help"}, args[0]) {
+	if len(args) == 0 {
 		return printHelp(stdout, stderr)
 	}
 
-	command := args[0]
-	options, err := parseArgs(command, args[1:])
-	if errors.Is(err, flag.ErrHelp) {
+	options, err := parseArgs(args)
+	if errors.Is(err, pflag.ErrHelp) {
 		return printHelp(stdout, stderr)
 	}
 	if err != nil {
@@ -71,6 +71,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
+	command := options.command
 	client, err := newClient(options)
 	if err != nil {
 		return reportFailure(stderr, command, err)
@@ -156,47 +157,49 @@ func reportAbsent(stderr io.Writer, name string) int {
 }
 
 type commandOptions struct {
+	command  string
 	coreURL  string
 	insecure bool
 	forward  rhaf.ForwardRequest
 }
 
-func parseArgs(command string, args []string) (commandOptions, error) {
+func parseArgs(args []string) (commandOptions, error) {
 	var options commandOptions
 	desired := &options.forward
-	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags := pflag.NewFlagSet("rhaf-portal-cli", pflag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&options.coreURL, "core-url", "", "Core management base URL")
 	flags.BoolVar(&options.insecure, "insecure", false, "skip HTTPS certificate verification")
-	switch command {
-	case "create", "replace":
-		flags.StringVar(&desired.Address, "address", "", "MCP endpoint address")
-		flags.StringVar(&desired.NamespaceBase, "namespace-base", "", "namespace base")
-	case "list", "get":
-	default:
-		return options, fmt.Errorf("unknown command %q", command)
-	}
-
-	// Accept NAME before flags as well as the flag package's flags-first form.
-	if command != "list" && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		desired.Name, args = args[0], args[1:]
-	}
+	flags.StringVar(&desired.Address, "address", "", "MCP endpoint address")
+	flags.StringVar(&desired.NamespaceBase, "namespace-base", "", "namespace base")
 	if err := flags.Parse(args); err != nil {
 		return options, err
 	}
-	if command != "list" && desired.Name == "" && flags.NArg() == 1 {
-		desired.Name = flags.Arg(0)
-	} else if flags.NArg() != 0 {
-		return options, errors.New("unexpected positional arguments")
-	}
-	if command != "list" && desired.Name == "" {
-		return options, errors.New("specify one forward name")
-	}
-	if command == "create" || command == "replace" {
+	options.command = flags.Arg(0)
+	switch options.command {
+	case "":
+		return options, errors.New("specify a command")
+	case "help":
+		return options, pflag.ErrHelp
+	case "create", "replace":
 		if strings.TrimSpace(desired.Address) == "" || strings.TrimSpace(desired.NamespaceBase) == "" {
 			return options, errors.New("specify both --address and --namespace-base")
 		}
+	case "list", "get":
+		if flags.Changed("address") || flags.Changed("namespace-base") {
+			return options, errors.New("--address and --namespace-base are only valid for create and replace")
+		}
+	default:
+		return options, fmt.Errorf("unknown command %q", options.command)
 	}
+
+	switch {
+	case options.command == "list" && flags.NArg() != 1:
+		return options, errors.New("list takes no forward name")
+	case options.command != "list" && (flags.NArg() != 2 || flags.Arg(1) == ""):
+		return options, errors.New("specify one forward name")
+	}
+	desired.Name = flags.Arg(1)
 
 	return options, options.validateCoreURL()
 }
